@@ -1,0 +1,5 @@
+MODE retention_mode(255)
+ARTIFACTS nodes=0 tree_tokens=0 split_tokens=0 split_trivia=0
+EMBEDDED <nil>
+DIAGS 1
+error JKIT_RETENTION_UNSUPPORTED 0:0

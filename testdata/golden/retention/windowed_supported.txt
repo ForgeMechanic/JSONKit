@@ -1,0 +1,4 @@
+MODE windowed_cst
+ARTIFACTS nodes=7 tree_tokens=6 split_tokens=0 split_trivia=0
+EMBEDDED <nil>
+DIAGS 0

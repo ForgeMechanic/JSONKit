@@ -1,0 +1,332 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (for example: v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+      publish:
+        description: "If true, tag and publish release. If false, prepare notes only."
+        required: false
+        default: false
+        type: boolean
+      use_ai_notes:
+        description: "Use GitHub Models to draft notes (falls back to baseline notes on failure)."
+        required: false
+        default: true
+        type: boolean
+      notes_file:
+        description: "Optional path to manually edited release notes file (for publish runs)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  models: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Validate version input
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $VERSION"
+            echo "Expected SemVer tag format like v0.1.0"
+            exit 1
+          fi
+
+      - name: Check gofmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t GO_FILES < <(git ls-files '*.go')
+          if [ "${#GO_FILES[@]}" -eq 0 ]; then
+            exit 0
+          fi
+          UNFORMATTED="$(gofmt -l "${GO_FILES[@]}")"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Run root tests
+        run: go test ./...
+
+      - name: Run benchmark-module tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pushd tools/bench/jsonbench >/dev/null
+          GOWORK=off go test ./...
+          popd >/dev/null
+
+      - name: Ensure clean working tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree is dirty after validation steps:"
+            git status --short
+            exit 1
+          fi
+
+  prepare:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare release metadata
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+            echo "Tag already exists: $VERSION"
+            exit 1
+          fi
+
+          PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="$PREV_TAG..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+
+          {
+            echo "commit_summary<<EOF"
+            git log --no-merges --pretty=format:'- %h %s' "$RANGE"
+            echo
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate baseline notes
+        id: generated_notes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = '${{ steps.prep.outputs.version }}';
+            const response = await github.rest.repos.generateReleaseNotes({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              target_commitish: context.sha,
+            });
+            core.setOutput("body", response.data.body || "");
+
+      - name: Generate notes with Copilot (optional)
+        id: copilot_notes
+        if: ${{ inputs.use_ai_notes }}
+        continue-on-error: true
+        env:
+          GITHUB_MODELS_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.prep.outputs.version }}
+          COMMIT_SUMMARY: ${{ steps.prep.outputs.commit_summary }}
+          BASE_NOTES: ${{ steps.generated_notes.outputs.body }}
+          COPILOT_MODEL: openai/gpt-4.1-mini
+        shell: bash
+        run: |
+          set -euo pipefail
+          PAYLOAD="$(jq -n \
+            --arg model "$COPILOT_MODEL" \
+            --arg version "$VERSION" \
+            --arg commits "$COMMIT_SUMMARY" \
+            --arg baseline "$BASE_NOTES" \
+            '{
+              model: $model,
+              temperature: 0.2,
+              messages: [
+                {
+                  role: "system",
+                  content: "You write concise GitHub release notes for end users. Keep them factual and structured."
+                },
+                {
+                  role: "user",
+                  content: ("Write release notes for " + $version + ". Use Markdown with sections: Highlights, API & Behavior, Performance, Docs. Keep to what is supported by the commit list and baseline notes.\\n\\nCommit summary:\\n" + $commits + "\\n\\nBaseline notes:\\n" + $baseline)
+                }
+              ]
+            }')"
+
+          RESPONSE="$(curl -sSf https://models.github.ai/inference/chat/completions \
+            -H "Authorization: Bearer $GITHUB_MODELS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")"
+
+          NOTES="$(printf '%s' "$RESPONSE" | jq -r '.choices[0].message.content // empty')"
+          if [ -z "$NOTES" ]; then
+            echo "Copilot returned empty notes"
+            exit 1
+          fi
+
+          {
+            echo "body<<EOF"
+            printf '%s\n' "$NOTES"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select release notes body
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          NOTES="${{ steps.copilot_notes.outputs.body }}"
+          if [ -z "$NOTES" ]; then
+            NOTES="${{ steps.generated_notes.outputs.body }}"
+          fi
+          {
+            echo "body<<EOF"
+            printf '%s\n' "$NOTES"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write notes artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cat > release/RELEASE_NOTES.md <<'EOF'
+          ${{ steps.notes.outputs.body }}
+          EOF
+          cat > release/RELEASE_INSTRUCTIONS.md <<'EOF'
+          Release preparation completed.
+
+          No tag or GitHub release has been created in this run.
+
+          Version: ${{ steps.prep.outputs.version }}
+          Commit:  ${{ github.sha }}
+
+          Next steps:
+          1. Download RELEASE_NOTES.md artifact.
+          2. Review/edit notes.
+          3. Re-run this workflow with:
+             - publish = true
+             - notes_file = path/to/your/edited-notes.md (recommended)
+             - use_ai_notes as desired
+          EOF
+
+      - name: Upload release prep artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-prep-${{ steps.prep.outputs.version }}
+          path: release/
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "## Release Preparation Complete"
+            echo ""
+            echo "- Version: \`${{ steps.prep.outputs.version }}\`"
+            echo "- Tag created: **no**"
+            echo "- Release published: **no**"
+            echo "- Artifact: \`release-prep-${{ steps.prep.outputs.version }}\`"
+            echo ""
+            echo "Re-run with \`publish=true\` after reviewing notes."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: ${{ inputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release prep artifact
+        if: ${{ inputs.notes_file == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-prep-${{ inputs.version }}
+          path: release
+
+      - name: Read manual release notes file
+        if: ${{ inputs.notes_file != '' }}
+        id: notes_manual
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="${{ inputs.notes_file }}"
+          if [ ! -f "$FILE" ]; then
+            echo "Manual notes file not found: $FILE"
+            exit 1
+          fi
+          {
+            echo "body<<EOF"
+            cat "$FILE"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Read generated release notes artifact
+        if: ${{ inputs.notes_file == '' }}
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f release/RELEASE_NOTES.md ]; then
+            echo "Missing release/RELEASE_NOTES.md artifact"
+            exit 1
+          fi
+          {
+            echo "body<<EOF"
+            cat release/RELEASE_NOTES.md
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create and push tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+            echo "Tag already exists: $VERSION"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "$VERSION"
+          git push origin "$VERSION"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.version }}
+          prerelease: ${{ inputs.prerelease }}
+          body: ${{ steps.notes_manual.outputs.body || steps.notes.outputs.body }}

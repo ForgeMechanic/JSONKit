@@ -1,0 +1,75 @@
+version: "3"
+
+vars:
+  JSON_BENCH_DIR: tools/bench/jsonbench
+  JSON_BENCH_ADAPTERS: '{{default "all" .JSON_BENCH_ADAPTERS}}'
+  JSON_BENCH_PROFILE: '{{default "strict" .JSON_BENCH_PROFILE}}'
+  JSON_BENCH_SIZES: '{{default "small,medium,large" .JSON_BENCH_SIZES}}'
+  JSON_BENCH_CORPUS: '{{default "basic" .JSON_BENCH_CORPUS}}'
+  JSON_BENCH_TIME: '{{default "2s" .JSON_BENCH_TIME}}'
+
+tasks:
+  bench:json:tidy:
+    desc: Tidy isolated JSON benchmark module dependencies.
+    cmds:
+      - |
+        cd {{.JSON_BENCH_DIR}}
+        GOWORK=off go mod tidy
+
+  bench:json:
+    desc: Run JSON benchmark suite with adapter/profile/size filters.
+    cmds:
+      - |
+        cd {{.JSON_BENCH_DIR}}
+        JSON_BENCH_ADAPTERS={{.JSON_BENCH_ADAPTERS}} JSON_BENCH_PROFILE={{.JSON_BENCH_PROFILE}} JSON_BENCH_SIZES={{.JSON_BENCH_SIZES}} JSON_BENCH_CORPUS={{.JSON_BENCH_CORPUS}} GOWORK=off go test -run '^$' -bench . -benchmem -benchtime={{.JSON_BENCH_TIME}} ./...
+
+  bench:json:smoke:
+    desc: Quick benchmark smoke check on the small corpus.
+    cmds:
+      - |
+        cd {{.JSON_BENCH_DIR}}
+        JSON_BENCH_ADAPTERS={{.JSON_BENCH_ADAPTERS}} JSON_BENCH_PROFILE={{.JSON_BENCH_PROFILE}} JSON_BENCH_SIZES=small JSON_BENCH_CORPUS={{.JSON_BENCH_CORPUS}} GOWORK=off go test -run '^$' -bench . -benchmem -benchtime=1x ./...
+
+  bench:json:compare:
+    desc: Compare adapters across both basic and stress corpora.
+    cmds:
+      - |
+        cd {{.JSON_BENCH_DIR}}
+        JSON_BENCH_ADAPTERS={{.JSON_BENCH_ADAPTERS}} JSON_BENCH_PROFILE={{.JSON_BENCH_PROFILE}} JSON_BENCH_SIZES={{.JSON_BENCH_SIZES}} JSON_BENCH_CORPUS=all GOWORK=off go test -run '^$' -bench . -benchmem -benchtime={{.JSON_BENCH_TIME}} ./...
+
+  testgen:stress:
+    desc: Generate deterministic stress fixtures into testdata/stress.
+    cmds:
+      - |
+        go run ./internal/testgen/cmd/stressgen -out testdata/stress -seed 20260216 -tiers small,medium,large
+
+  testgen:stress:dialects:
+    desc: Generate deterministic stress fixtures including jsonc/json5 variants.
+    cmds:
+      - |
+        go run ./internal/testgen/cmd/stressgen -out testdata/stress -seed 20260216 -tiers small,medium,large -jsonc -json5
+
+  cli:build:
+    desc: Build jsonkit CLI binary.
+    cmds:
+      - |
+        cd cmd/jsonkit
+        GOWORK=off go build -o ../../bin/jsonkit{{exeExt}} .
+    sources:
+      - cmd/jsonkit/**/*.go
+    generates:
+      - bin/jsonkit{{exeExt}}
+
+  cli:test:
+    desc: Test jsonkit CLI packages.
+    cmds:
+      - |
+        cd cmd/jsonkit
+        GOWORK=off go test ./...
+
+  cli:install:
+    desc: Install jsonkit CLI to GOPATH/bin.
+    cmds:
+      - |
+        cd cmd/jsonkit
+        GOWORK=off go install .

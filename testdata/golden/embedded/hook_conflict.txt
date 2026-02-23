@@ -1,0 +1,4 @@
+EMBEDDED requested=0:1 effective=0:1 terminator_hit=false term_span=0:0
+LEX_UNEXPECTED_CHAR 0:1
+PARSE_EXPECTED_VALUE 0:1
+JKIT_EMBEDDED_HOOK_CONFLICT 0:1

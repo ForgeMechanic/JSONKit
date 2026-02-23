@@ -1,0 +1,2 @@
+EMBEDDED requested=0:9 effective=0:9 terminator_hit=false term_span=0:0
+JKIT_EMBEDDED_TERMINATOR_MISSING 9:9
