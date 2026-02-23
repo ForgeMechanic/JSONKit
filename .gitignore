@@ -1,0 +1,14 @@
+# Generated golden fixture outputs (never commit)
+testdata/golden/.generated/
+tmp/golden-crlf/
+tmp/jsonkit-golden-crlf*/
+tools/bench/jsonbench/jsonbench.test.exe
+tools/bench/jsonbench/validate_cpu.pprof
+tools/bench/jsonbench/validate_mem.pprof
+tools/bench/jsonbench/*.out
+tools/bench/jsonbench/*.pprof
+tools/bench/jsonbench/*.test
+tools/bench/jsonbench/*.test.exe
+bin/
+cmd/jsonkit/jsonkit.exe
+coverage

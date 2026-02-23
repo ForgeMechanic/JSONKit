@@ -1,0 +1,2 @@
+# Golden fixture line-ending policy (canonical fixtures are LF only).
+testdata/golden/** text eol=lf
